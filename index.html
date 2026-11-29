@@ -306,7 +306,7 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
   const LS_ENTRIES = "kassazettel.entries.v1";
   const LS_KEY = "kassazettel.geminiKey";
   const LS_MODEL = "kassazettel.geminiModel";
-  const APP_VERSION = "3";
+  const APP_VERSION = "4";
   const DEFAULT_MODEL = "gemini-3.8-flash";
   const PREFERRED_MODELS = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.6-flash", "gemini-3.5-flash-lite"];
   // Alte, gesperrte Modelle aus früheren Versionen vergessen
@@ -396,21 +396,36 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
 
   class AiError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
 
+  const TIMEOUT_MS = 60000;
+
   async function geminiFetch(path, opts = {}) {
     const key = getKey();
     if (!key) throw new AiError("no_key", "Kein Schlüssel");
-    let res;
+    // Eigener Abbruch: Zeitlimit oder Abbrechen-Knopf des Nutzers
+    const ctl = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, TIMEOUT_MS);
+    const outer = opts.signal;
+    if (outer) { if (outer.aborted) ctl.abort(); else outer.addEventListener("abort", () => ctl.abort(), { once: true }); }
+    let res, body = null;
     try {
-      res = await fetch(API + path, {
-        ...opts,
-        headers: { "Content-Type": "application/json", "x-goog-api-key": key, ...(opts.headers || {}) },
-      });
-    } catch (e) {
-      if (e && e.name === "AbortError") throw new AiError("cancelled", "");
-      throw new AiError("network", "Keine Verbindung");
-    }
-    let body = null;
-    try { body = await res.json(); } catch (e) {}
+      try {
+        res = await fetch(API + path, {
+          method: opts.method || "GET",
+          body: opts.body,
+          signal: ctl.signal,
+          headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+        });
+      } catch (e) {
+        if (timedOut) throw new AiError("timeout", "Keine Antwort nach " + TIMEOUT_MS / 1000 + " Sekunden");
+        if (e && e.name === "AbortError") throw new AiError("cancelled", "");
+        throw new AiError("network", "Keine Verbindung");
+      }
+      try { body = await res.json(); } catch (e) {
+        if (timedOut) throw new AiError("timeout", "Keine Antwort nach " + TIMEOUT_MS / 1000 + " Sekunden");
+        if (outer && outer.aborted) throw new AiError("cancelled", "");
+      }
+    } finally { clearTimeout(timer); }
     if (!res.ok) {
       const msg = (body && body.error && body.error.message) || ("HTTP " + res.status);
       const status = body && body.error && body.error.status;
@@ -457,39 +472,42 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
     throw last;
   }
 
-  const SCHEMA = {
-    type: "OBJECT",
-    properties: {
-      betrag: { type: "NUMBER", nullable: true, description: "Zu zahlender Gesamtbetrag in Euro" },
-      datum: { type: "STRING", nullable: true, description: "YYYY-MM-DD" },
-      haendler: { type: "STRING" },
-      kategorie: { type: "STRING", enum: CATS.map(c => c.id) },
-    },
-    required: ["betrag", "datum", "haendler", "kategorie"],
-  };
-
   function askGemini(prompt, image, signal) {
     return withModelFallback(model => askGeminiWith(model, prompt, image, signal));
   }
 
+  // Bewusst schlicht: kein temperature (bei Gemini 3 veraltet), kein Schema (kein "nullable" mehr).
+  // Das JSON-Format steht im Text der Anfrage; die Antwort wird tolerant gelesen.
   async function askGeminiWith(model, prompt, image, signal) {
     const parts = [{ text: prompt }];
     if (image) parts.push({ inline_data: { mime_type: image.type, data: image.data } });
-    const body = await geminiFetch("/models/" + encodeURIComponent(model) + ":generateContent", {
+    const path = "/models/" + encodeURIComponent(model) + ":generateContent";
+    const send = withJsonMode => geminiFetch(path, {
       method: "POST",
       signal,
-      body: JSON.stringify({
-        contents: [{ role: "user", parts }],
-        generationConfig: { temperature: 0, responseMimeType: "application/json", responseSchema: SCHEMA },
-      }),
+      body: JSON.stringify(withJsonMode
+        ? { contents: [{ role: "user", parts }], generationConfig: { responseMimeType: "application/json" } }
+        : { contents: [{ role: "user", parts }] }),
     });
+    let body;
+    try { body = await send(true); }
+    catch (e) { if (e && e.code === "request") body = await send(false); else throw e; }
     const cand = body && body.candidates && body.candidates[0];
-    const text = cand && cand.content && (cand.content.parts || []).map(p => p.text || "").join("");
-    if (!text) throw new AiError("empty", (body && body.promptFeedback && body.promptFeedback.blockReason) || "Leere Antwort");
+    const text = cand && cand.content && (cand.content.parts || []).filter(p => !p.thought).map(p => p.text || "").join("");
+    if (!text) {
+      const why = (body && body.promptFeedback && body.promptFeedback.blockReason) || (cand && cand.finishReason) || "Leere Antwort";
+      throw new AiError("empty", "Leere Antwort von Gemini (" + why + ")");
+    }
     try { return JSON.parse(text); } catch (e) {}
     const m = text.match(/\{[\s\S]*\}/);
     if (m) { try { return JSON.parse(m[0]); } catch (e) {} }
-    throw new AiError("bad_json", text);
+    throw new AiError("bad_json", "Antwort war kein JSON: " + text.slice(0, 120));
+  }
+
+  // Kurze Begründung für die Anzeige, damit man Fehler am Handy lesen kann
+  function detail(e) {
+    if (!e || !e.message || ["cancelled", "no_key"].includes(e.code)) return "";
+    return " Details: " + String(e.message).slice(0, 200);
   }
 
   function errorCopy(code) {
@@ -500,6 +518,7 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
       case "bad_model": return "Gemini hat kein passendes Modell angenommen. Bitte in den Einstellungen „Speichern und prüfen“ tippen.";
       case "quota": return "Gemini-Kontingent gerade erschöpft. Bitte später nochmal versuchen oder selbst eintragen.";
       case "network": return "Keine Internetverbindung. Bitte den Betrag selbst eintragen.";
+      case "timeout": return "Gemini hat nicht rechtzeitig geantwortet. Bitte nochmal versuchen oder selbst eintragen.";
       default: return "Der Beleg konnte nicht ausgewertet werden. Bitte die Felder prüfen und ergänzen.";
     }
   }
@@ -508,7 +527,9 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
   const rules = () =>
     "Kategorien: " + catList + ". " +
     "Hinweise: Billa, Spar, Hofer, Lidl, Penny, Bäckerei = lebensmittel; dm, Bipa, Baumarkt, Ikea = drogerie; Tankstellen (OMV, BP, Shell, Eni, Jet), Parken, Maut, Werkstatt = auto; Restaurant, Café, Lieferdienst = gastro; Apotheke, Arzt = gesundheit; Strom, Miete, Internet, Handy, Versicherung = wohnen. " +
-    "Heute ist " + today() + ". Ein Datum in der Zukunft ist falsch, dann null. Unbekannter Betrag: null. haendler: kurzer Name, sonst leer.";
+    "Heute ist " + today() + ". Ein Datum in der Zukunft ist falsch, dann null. " +
+    'Antworte NUR mit einem JSON-Objekt ohne weiteren Text, genau so: {"betrag": 23.4, "datum": "2026-11-28", "haendler": "OMV", "kategorie": "auto"}. ' +
+    "betrag ist eine Zahl mit Punkt als Dezimaltrenner oder null, datum ist YYYY-MM-DD oder null, haendler ein kurzer Name oder leer, kategorie genau eine ID aus der Liste.";
 
   function applyResult(r, base) {
     const out = { ...base };
@@ -667,8 +688,7 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
     } catch (e) {
       if (S.draft === base) {
         const code = e && e.code;
-        const extra = e && e.message && ["request", "server", "empty", "bad_model"].includes(code) ? " (" + String(e.message).slice(0, 160) + ")" : "";
-        setNote(errorCopy(code) + extra, code !== "cancelled");
+        setNote(errorCopy(code) + detail(e), code !== "cancelled");
       }
     } finally {
       if (S.ctl === ctl) S.ctl = null;
@@ -688,10 +708,13 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
       return;
     }
     const btn = $("say-go"); btn.disabled = true; btn.textContent = "Werte aus …";
+    $("partial").textContent = "Gemini wertet aus. Mit „Abbrechen“ kannst du selbst eintragen.";
+    const ctl = new AbortController(); S.textCtl = ctl;
     try {
       const r = await askGemini(
         'Jemand hat eine Ausgabe gesprochen oder getippt, möglicherweise mit Fehlern der Spracherkennung: "' + text.replace(/"/g, "'").slice(0, 500) + '". ' +
-        'Erkenne Betrag (z. B. "23 Euro 40" = 23.40), Datum (z. B. "gestern" relativ zu heute, sonst null) und wofür bzw. wo. ' + rules()
+        'Erkenne Betrag (z. B. "23 Euro 40" = 23.40), Datum (z. B. "gestern" relativ zu heute, sonst null) und wofür bzw. wo. ' + rules(),
+        null, ctl.signal
       );
       const d = applyResult(r, base);
       openReview(d);
@@ -699,9 +722,11 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
     } catch (e) {
       openReview(base);
       const code = e && e.code;
-      setNote(code === "bad_key" || code === "bad_model" || code === "quota" ? errorCopy(code) : "Einfach ausgewertet. Bitte prüfen.", !base.cents || code === "bad_key" || code === "bad_model");
+      if (code === "cancelled") setNote(base.cents ? "Einfach ausgewertet. Bitte prüfen." : "Kein Betrag erkannt. Bitte eintragen.", !base.cents);
+      else setNote("Gemini konnte nicht auswerten, daher einfach ausgewertet. Bitte prüfen." + detail(e), true);
     } finally {
-      btn.disabled = false; btn.textContent = "Auswerten";
+      if (S.textCtl === ctl) S.textCtl = null;
+      btn.disabled = false; btn.textContent = "Auswerten"; $("partial").textContent = "";
     }
   }
 
@@ -838,21 +863,22 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
       let model = chosen;
       if (!models.some(m => m.id === model)) model = models.length ? models[0].id : DEFAULT_MODEL;
       lsSet(LS_MODEL, model);
-      note.textContent = "Teste Modell …";
-      await withModelFallback(id => geminiFetch("/models/" + encodeURIComponent(id) + ":generateContent", {
-        method: "POST",
-        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Antworte nur mit ok." }] }] }),
-      }));
+      note.textContent = "Teste eine echte Auswertung …";
+      const r = await askGemini('Jemand hat eine Ausgabe getippt: "12 Euro 90 Billa". Erkenne Betrag und wofür. ' + rules());
       fillModelSelect(models);
-      note.textContent = "Schlüssel funktioniert. Modell: " + getModel() + ".";
-      note.className = "note ok";
+      const ok = r && Number(r.betrag) === 12.9;
+      note.textContent = ok
+        ? "Alles funktioniert. Modell: " + getModel() + "."
+        : "Schlüssel funktioniert, aber die Testantwort war ungewöhnlich: " + JSON.stringify(r).slice(0, 120);
+      note.className = ok ? "note ok" : "note warn";
     } catch (e) {
       lsSet(LS_MODEL, chosen || DEFAULT_MODEL);
       note.textContent = e && e.code === "bad_key" ? "Gemini lehnt diesen Schlüssel ab. Bitte nochmal kopieren." :
         e && e.code === "network" ? "Keine Verbindung. Schlüssel ist gespeichert, Prüfung später." :
         e && e.code === "bad_model" ? "Kein Gemini-Modell nimmt Anfragen an: " + e.message :
         e && e.code === "quota" ? "Kontingent erschöpft: " + e.message :
-        "Prüfung nicht möglich: " + (e && e.message || "unbekannter Fehler");
+        e && e.code === "timeout" ? "Gemini hat nicht rechtzeitig geantwortet." + detail(e) :
+        "Prüfung fehlgeschlagen." + (detail(e) || " Details: unbekannter Fehler");
       note.className = "note warn";
     }
     updateHints();
@@ -867,7 +893,11 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
     if (f) { closeReview(); analysePhoto(f); }
   });
   $("say-btn").onclick = () => { closeReview(); $("say-panel").hidden = false; $("say").focus(); };
-  $("say-cancel").onclick = () => { stopListening(); $("say-panel").hidden = true; };
+  $("say-cancel").onclick = () => {
+    stopListening();
+    if (S.textCtl) { S.textCtl.abort(); return; } // Auswertung abbrechen, dann einfache Auswertung anzeigen
+    $("say-panel").hidden = true;
+  };
   $("say-go").onclick = analyseText;
   $("say").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); analyseText(); } });
   $("mic").onclick = () => { if (S.listening) stopListening(); else startListening(); };
