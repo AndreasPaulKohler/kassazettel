@@ -1,5 +1,5 @@
 // Offline-Speicher für die App-Dateien. Bei jeder Änderung an der App VERSION erhöhen.
-const VERSION = "kassazettel-v2";
+const VERSION = "kassazettel-v3";
 const FILES = ["./", "index.html", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", event => {
@@ -20,8 +20,9 @@ self.addEventListener("fetch", event => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return; // Gemini und Schriften nicht abfangen
   // Erst Netz (damit Updates sofort ankommen), offline aus dem Speicher
+  // cache: "no-cache" fragt immer beim Server nach, statt eine bis zu 10 Minuten alte Kopie zu nehmen
   event.respondWith(
-    fetch(req)
+    fetch(req.url, { cache: "no-cache", credentials: "same-origin" })
       .then(res => {
         if (res && res.ok) { const copy = res.clone(); caches.open(VERSION).then(c => c.put(req, copy)); }
         return res;

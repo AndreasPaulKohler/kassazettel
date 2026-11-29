@@ -281,7 +281,7 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
   </section>
 
   <footer>
-    <span class="muted small">Gespeichert nur auf diesem Gerät.</span>
+    <span class="muted small" id="foot-info">Gespeichert nur auf diesem Gerät.</span>
     <button class="btn" id="csv" type="button" hidden>Monat als CSV</button>
   </footer>
 </main>
@@ -306,7 +306,11 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
   const LS_ENTRIES = "kassazettel.entries.v1";
   const LS_KEY = "kassazettel.geminiKey";
   const LS_MODEL = "kassazettel.geminiModel";
-  const DEFAULT_MODEL = "gemini-flash-latest";
+  const APP_VERSION = "3";
+  const DEFAULT_MODEL = "gemini-3.8-flash";
+  const PREFERRED_MODELS = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.6-flash", "gemini-3.5-flash-lite"];
+  // Alte, gesperrte Modelle aus früheren Versionen vergessen
+  try { if (/^gemini-(1|2)\./.test(localStorage.getItem("kassazettel.geminiModel") || "")) localStorage.removeItem("kassazettel.geminiModel"); } catch (e) {}
   const API = "https://generativelanguage.googleapis.com/v1beta";
   const eur = new Intl.NumberFormat("de-AT", { style: "currency", currency: "EUR" });
   const dec = new Intl.NumberFormat("de-AT", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -436,7 +440,9 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
     let model = getModel();
     try { return await run(model); }
     catch (e) { if (!e || e.code !== "bad_model") throw e; tried.add(model); }
-    const candidates = (await listModels()).map(m => m.id).filter(id => !tried.has(id)).slice(0, 5);
+    let listed = [];
+    try { listed = (await listModels()).map(m => m.id); } catch (e) { if (e && e.code !== "bad_model") throw e; }
+    const candidates = [...new Set(PREFERRED_MODELS.concat(listed))].filter(id => !tried.has(id)).slice(0, 6);
     let last = new AiError("bad_model", "Kein passendes Modell gefunden");
     for (const id of candidates) {
       try {
@@ -884,13 +890,14 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
 
   // ---------- Start ----------
   S.month = monthOf(today());
+  $("foot-info").textContent = "Gespeichert nur auf diesem Gerät · Version " + APP_VERSION;
   fillCatSelect();
   S.entries = loadEntries();
   setupSpeech();
   render();
   try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist(); } catch (e) {}
   if ("serviceWorker" in navigator && location.protocol === "https:") {
-    window.addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+    window.addEventListener("load", () => navigator.serviceWorker.register("sw.js", { updateViaCache: "none" }).then(r => r.update()).catch(() => {}));
   }
 })();
 </script>
