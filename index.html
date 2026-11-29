@@ -306,7 +306,7 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
   const LS_ENTRIES = "kassazettel.entries.v1";
   const LS_KEY = "kassazettel.geminiKey";
   const LS_MODEL = "kassazettel.geminiModel";
-  const DEFAULT_MODEL = "gemini-2.5-flash";
+  const DEFAULT_MODEL = "gemini-flash-latest";
   const API = "https://generativelanguage.googleapis.com/v1beta";
   const eur = new Intl.NumberFormat("de-AT", { style: "currency", currency: "EUR" });
   const dec = new Intl.NumberFormat("de-AT", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -426,8 +426,29 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
       .filter(m => (m.supportedGenerationMethods || []).includes("generateContent"))
       .map(m => ({ id: String(m.name || "").replace(/^models\//, ""), label: m.displayName || m.name }))
       .filter(m => /^gemini-/.test(m.id) && !/(embedding|tts|image|audio|live|native|robotics|computer)/i.test(m.id));
-    const score = id => (/flash/.test(id) ? 100 : 0) - (/lite/.test(id) ? 5 : 0) - (/(preview|exp)/.test(id) ? 20 : 0) + (parseFloat((id.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1]) || 0);
+    const score = id => (/flash/.test(id) ? 100 : 0) + (/latest$/.test(id) ? 50 : 0) - (/lite/.test(id) ? 5 : 0) - (/(preview|exp)/.test(id) ? 3 : 0) + 10 * (parseFloat((id.match(/gemini-(\d+(?:\.\d+)?)/) || [])[1]) || 0);
     return models.sort((a, b) => score(b.id) - score(a.id));
+  }
+
+  // Probiert das gespeicherte Modell; wenn Google es ablehnt, der Reihe nach die nächstbesten.
+  async function withModelFallback(run) {
+    const tried = new Set();
+    let model = getModel();
+    try { return await run(model); }
+    catch (e) { if (!e || e.code !== "bad_model") throw e; tried.add(model); }
+    const candidates = (await listModels()).map(m => m.id).filter(id => !tried.has(id)).slice(0, 5);
+    let last = new AiError("bad_model", "Kein passendes Modell gefunden");
+    for (const id of candidates) {
+      try {
+        const out = await run(id);
+        lsSet(LS_MODEL, id);
+        return out;
+      } catch (e) {
+        if (!e || e.code !== "bad_model") throw e;
+        last = e;
+      }
+    }
+    throw last;
   }
 
   const SCHEMA = {
@@ -441,10 +462,14 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
     required: ["betrag", "datum", "haendler", "kategorie"],
   };
 
-  async function askGemini(prompt, image, signal) {
+  function askGemini(prompt, image, signal) {
+    return withModelFallback(model => askGeminiWith(model, prompt, image, signal));
+  }
+
+  async function askGeminiWith(model, prompt, image, signal) {
     const parts = [{ text: prompt }];
     if (image) parts.push({ inline_data: { mime_type: image.type, data: image.data } });
-    const body = await geminiFetch("/models/" + encodeURIComponent(getModel()) + ":generateContent", {
+    const body = await geminiFetch("/models/" + encodeURIComponent(model) + ":generateContent", {
       method: "POST",
       signal,
       body: JSON.stringify({
@@ -466,7 +491,7 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
       case "cancelled": return "";
       case "no_key": return "Für das automatische Auslesen in den Einstellungen einen Gemini-Schlüssel eintragen.";
       case "bad_key": return "Gemini lehnt den Schlüssel ab. Bitte in den Einstellungen prüfen.";
-      case "bad_model": return "Das gewählte Modell gibt es nicht mehr. Bitte in den Einstellungen ein anderes wählen.";
+      case "bad_model": return "Gemini hat kein passendes Modell angenommen. Bitte in den Einstellungen „Speichern und prüfen“ tippen.";
       case "quota": return "Gemini-Kontingent gerade erschöpft. Bitte später nochmal versuchen oder selbst eintragen.";
       case "network": return "Keine Internetverbindung. Bitte den Betrag selbst eintragen.";
       default: return "Der Beleg konnte nicht ausgewertet werden. Bitte die Felder prüfen und ergänzen.";
@@ -634,7 +659,11 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
       const d = applyResult(r, base); S.draft = d; setFields(d);
       setNote(d.cents ? "Bitte kurz prüfen und speichern." : "Kein Gesamtbetrag erkannt. Bitte selbst eintragen.", !d.cents);
     } catch (e) {
-      if (S.draft === base) setNote(errorCopy(e && e.code), !!(e && e.code !== "cancelled"));
+      if (S.draft === base) {
+        const code = e && e.code;
+        const extra = e && e.message && ["request", "server", "empty", "bad_model"].includes(code) ? " (" + String(e.message).slice(0, 160) + ")" : "";
+        setNote(errorCopy(code) + extra, code !== "cancelled");
+      }
     } finally {
       if (S.ctl === ctl) S.ctl = null;
       if (S.draft && S.draft.preview === preview) setReading(false);
@@ -803,13 +832,20 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
       let model = chosen;
       if (!models.some(m => m.id === model)) model = models.length ? models[0].id : DEFAULT_MODEL;
       lsSet(LS_MODEL, model);
+      note.textContent = "Teste Modell …";
+      await withModelFallback(id => geminiFetch("/models/" + encodeURIComponent(id) + ":generateContent", {
+        method: "POST",
+        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Antworte nur mit ok." }] }] }),
+      }));
       fillModelSelect(models);
-      note.textContent = "Schlüssel funktioniert. Modell: " + model + ".";
+      note.textContent = "Schlüssel funktioniert. Modell: " + getModel() + ".";
       note.className = "note ok";
     } catch (e) {
       lsSet(LS_MODEL, chosen || DEFAULT_MODEL);
       note.textContent = e && e.code === "bad_key" ? "Gemini lehnt diesen Schlüssel ab. Bitte nochmal kopieren." :
         e && e.code === "network" ? "Keine Verbindung. Schlüssel ist gespeichert, Prüfung später." :
+        e && e.code === "bad_model" ? "Kein Gemini-Modell nimmt Anfragen an: " + e.message :
+        e && e.code === "quota" ? "Kontingent erschöpft: " + e.message :
         "Prüfung nicht möglich: " + (e && e.message || "unbekannter Fehler");
       note.className = "note warn";
     }
