@@ -1,5 +1,5 @@
 // Offline-Speicher für die App-Dateien. Bei jeder Änderung an der App VERSION erhöhen.
-const VERSION = "kassazettel-v4";
+const VERSION = "kassazettel-v5";
 const FILES = ["./", "index.html", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png"];
 
 self.addEventListener("install", event => {

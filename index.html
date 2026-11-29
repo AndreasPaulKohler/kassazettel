@@ -306,7 +306,7 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
   const LS_ENTRIES = "kassazettel.entries.v1";
   const LS_KEY = "kassazettel.geminiKey";
   const LS_MODEL = "kassazettel.geminiModel";
-  const APP_VERSION = "4";
+  const APP_VERSION = "5";
   const DEFAULT_MODEL = "gemini-3.8-flash";
   const PREFERRED_MODELS = ["gemini-3.8-flash", "gemini-flash-latest", "gemini-3.6-flash", "gemini-3.5-flash-lite"];
   // Alte, gesperrte Modelle aus früheren Versionen vergessen
@@ -449,27 +449,40 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
     return models.sort((a, b) => score(b.id) - score(a.id));
   }
 
-  // Probiert das gespeicherte Modell; wenn Google es ablehnt, der Reihe nach die nächstbesten.
+  // Probiert das gespeicherte Modell. Lehnt Google es ab (gibt es nicht) oder ist es überlastet
+  // bzw. das Kontingent erschöpft, geht es der Reihe nach mit den nächstbesten Modellen weiter.
+  // Nur ein dauerhaft fehlendes Modell wird ersetzt; bei Überlastung bleibt die Wahl gespeichert.
+  const FALLBACK_CODES = ["bad_model", "server", "quota"];
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
   async function withModelFallback(run) {
     const tried = new Set();
-    let model = getModel();
+    const model = getModel();
+    let last;
     try { return await run(model); }
-    catch (e) { if (!e || e.code !== "bad_model") throw e; tried.add(model); }
+    catch (e) {
+      if (!e || !FALLBACK_CODES.includes(e.code)) throw e;
+      last = e;
+      if (e.code === "server") {
+        await sleep(1500); // kurzer zweiter Versuch, Überlastung ist oft nach Sekunden vorbei
+        try { return await run(model); }
+        catch (e2) { if (!e2 || !FALLBACK_CODES.includes(e2.code)) throw e2; last = e2; }
+      }
+      tried.add(model);
+    }
     let listed = [];
-    try { listed = (await listModels()).map(m => m.id); } catch (e) { if (e && e.code !== "bad_model") throw e; }
-    const candidates = [...new Set(PREFERRED_MODELS.concat(listed))].filter(id => !tried.has(id)).slice(0, 6);
-    let last = new AiError("bad_model", "Kein passendes Modell gefunden");
+    try { listed = (await listModels()).map(m => m.id); } catch (e) { if (e && e.code === "cancelled") throw e; }
+    const candidates = [...new Set(PREFERRED_MODELS.concat(listed))].filter(id => !tried.has(id)).slice(0, 5);
     for (const id of candidates) {
       try {
         const out = await run(id);
-        lsSet(LS_MODEL, id);
+        if (last && last.code === "bad_model") lsSet(LS_MODEL, id);
         return out;
       } catch (e) {
-        if (!e || e.code !== "bad_model") throw e;
+        if (!e || !FALLBACK_CODES.includes(e.code)) throw e;
         last = e;
       }
     }
-    throw last;
+    throw last || new AiError("bad_model", "Kein passendes Modell gefunden");
   }
 
   function askGemini(prompt, image, signal) {
@@ -517,6 +530,7 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
       case "bad_key": return "Gemini lehnt den Schlüssel ab. Bitte in den Einstellungen prüfen.";
       case "bad_model": return "Gemini hat kein passendes Modell angenommen. Bitte in den Einstellungen „Speichern und prüfen“ tippen.";
       case "quota": return "Gemini-Kontingent gerade erschöpft. Bitte später nochmal versuchen oder selbst eintragen.";
+      case "server": return "Gemini ist gerade überlastet, auch die Ausweich-Modelle. Bitte in ein paar Minuten nochmal versuchen oder selbst eintragen.";
       case "network": return "Keine Internetverbindung. Bitte den Betrag selbst eintragen.";
       case "timeout": return "Gemini hat nicht rechtzeitig geantwortet. Bitte nochmal versuchen oder selbst eintragen.";
       default: return "Der Beleg konnte nicht ausgewertet werden. Bitte die Felder prüfen und ergänzen.";
@@ -868,7 +882,7 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
       fillModelSelect(models);
       const ok = r && Number(r.betrag) === 12.9;
       note.textContent = ok
-        ? "Alles funktioniert. Modell: " + getModel() + "."
+        ? "Alles funktioniert. Schlüssel und Auswertung sind in Ordnung."
         : "Schlüssel funktioniert, aber die Testantwort war ungewöhnlich: " + JSON.stringify(r).slice(0, 120);
       note.className = ok ? "note ok" : "note warn";
     } catch (e) {
@@ -878,6 +892,7 @@ footer { display: flex; justify-content: space-between; align-items: center; gap
         e && e.code === "bad_model" ? "Kein Gemini-Modell nimmt Anfragen an: " + e.message :
         e && e.code === "quota" ? "Kontingent erschöpft: " + e.message :
         e && e.code === "timeout" ? "Gemini hat nicht rechtzeitig geantwortet." + detail(e) :
+        e && e.code === "server" ? "Der Schlüssel ist in Ordnung, aber Gemini ist gerade überlastet. Bitte in ein paar Minuten nochmal prüfen." + detail(e) :
         "Prüfung fehlgeschlagen." + (detail(e) || " Details: unbekannter Fehler");
       note.className = "note warn";
     }
